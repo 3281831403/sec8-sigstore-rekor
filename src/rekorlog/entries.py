@@ -19,7 +19,7 @@ MAX_TREE = 2 ** 20
 MAX_TIME = 2 ** 63 - 1
 
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
-_HEX = re.compile(r"[0-9a-fA-F]+\Z")
+_HEX = re.compile(r"[0-9a-f]+\Z")
 
 
 def _hex(value, what, width=None):
@@ -37,8 +37,8 @@ def canonical_json(value):
     try:
         return json.dumps(
             value,
-            sort_keys=False,
-            separators=(", ", ": "),
+            sort_keys=True,
+            separators=(",", ":"),
             ensure_ascii=False,
             allow_nan=False,
         )
@@ -50,7 +50,7 @@ def leaf_hash(body):
     """RFC 6962 leaf hash of an entry body."""
     if not isinstance(body, (bytes, bytearray)):
         raise ValueError("body must be bytes")
-    return hashlib.sha256(bytes(body)).hexdigest()
+    return hashlib.sha256(b"\x00" + bytes(body)).hexdigest()
 
 
 def merkle_root(leaves):
@@ -59,14 +59,15 @@ def merkle_root(leaves):
         raise ValueError("a Merkle tree needs at least one leaf")
     if len(leaves) > MAX_TREE:
         raise ValueError("Merkle tree is too large")
-    level = [_hex(item, "leaf", 32).encode("ascii") for item in leaves]
+    level = [bytes.fromhex(_hex(item, "leaf", 32)) for item in leaves]
     while len(level) > 1:
-        if len(level) % 2:
-            level.append(level[-1])
-        level = [
+        merged = [
             hashlib.sha256(b"\x01" + level[index] + level[index + 1]).digest()
-            for index in range(0, len(level), 2)
+            for index in range(0, len(level) - 1, 2)
         ]
+        if len(level) % 2:
+            merged.append(level[-1])
+        level = merged
     return level[0].hex()
 
 
@@ -104,7 +105,7 @@ def verify_inclusion(leaf, index, size, proof, root):
     target, last = index, size - 1
     for sibling in siblings:
         other = bytes.fromhex(sibling)
-        if target % 2 == 0 or target == last:
+        if target % 2 == 1 or target == last:
             node = hashlib.sha256(b"\x01" + other + node).digest()
             while target % 2 == 0 and target != 0:
                 target //= 2
@@ -149,6 +150,8 @@ def parse_entry(entry):
     index = entry.get("logIndex")
     if not isinstance(index, int) or isinstance(index, bool):
         raise ValueError("log index must be an integer")
+    if index < 0:
+        raise ValueError("log index must not be negative")
     integrated = entry.get("integratedTime")
     if not isinstance(integrated, int) or isinstance(integrated, bool):
         raise ValueError("integrated time must be an integer")
@@ -183,6 +186,7 @@ def verify_set(entry, key_id):
         {
             "body": entry["body"],
             "integratedTime": entry["integratedTime"],
+            "logID": entry["logID"],
             "logIndex": entry["logIndex"],
         }
     ).encode("utf-8")
@@ -254,7 +258,7 @@ def advance_audit(session, stage, payload=None):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target <= current:
+    if target != current + 1:
         raise ValueError("audit stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "hashed":
